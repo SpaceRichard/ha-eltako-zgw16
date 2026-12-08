@@ -16,7 +16,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from . import gateway_identifier
 from .const import DOMAIN, CONF_DEVICE_ID
 from .coordinator import EltakoCoordinator
-from .mapping import classify_sensor, normalize_unit
+from .mapping import classify_sensor, normalize_unit, resolve_unit
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -130,9 +130,24 @@ class EltakoFunctionSensor(CoordinatorEntity[EltakoCoordinator], SensorEntity):
         has_legacy_entry = CONF_DEVICE_ID in entry.data
         self._attr_name = f"Eltako {friendly_name}" if has_legacy_entry else friendly_name
 
-        self._attr_native_unit_of_measurement = normalize_unit(unit)
+        api_unit = normalize_unit(unit)
+        resolved_unit = resolve_unit(unit, friendly_name)
+        if resolved_unit != api_unit:
+            _LOGGER.warning(
+                "Eltako: Das Gateway meldet fuer '%s' (Bus %s, Register %s) die Einheit %r, "
+                "erwartet wird %r. Es wird %r verwendet.",
+                friendly_name,
+                address,
+                self._function_key,
+                api_unit,
+                resolved_unit,
+                resolved_unit,
+            )
+        self._api_unit = api_unit
+        self._unit_warned = False
+        self._attr_native_unit_of_measurement = resolved_unit
         self._attr_device_class, self._attr_state_class = classify_sensor(
-            unit, friendly_name
+            resolved_unit, friendly_name
         )
 
         identifier = _device_identifier(entry, address)
@@ -150,6 +165,32 @@ class EltakoFunctionSensor(CoordinatorEntity[EltakoCoordinator], SensorEntity):
             manufacturer=device.get("manufacturer", "Eltako"),
             model=device.get("deviceType", "Eltako Device"),
         )
+
+    def _current_api_unit(self) -> str | None:
+        data = (self.coordinator.data or {}).get(self._address) or {}
+        for func in data.get("device", {}).get("functions", []):
+            if func.get("key", "").strip() == self._function_key:
+                return normalize_unit(func.get("unit"))
+        return None
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        # Diagnose: einmalig warnen, wenn das Gateway die Einheit spaeter aendert.
+        if not self._unit_warned:
+            current = self._current_api_unit()
+            if current is not None and current != self._api_unit:
+                self._unit_warned = True
+                _LOGGER.warning(
+                    "Eltako: Einheit von %s (Bus %s, Register %s) hat sich von %r auf %r "
+                    "geaendert; es wird weiter %r verwendet.",
+                    self.name,
+                    self._address,
+                    self._function_key,
+                    self._api_unit,
+                    current,
+                    self._attr_native_unit_of_measurement,
+                )
+        super()._handle_coordinator_update()
 
     @property
     def available(self) -> bool:
