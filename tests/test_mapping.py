@@ -3,7 +3,7 @@
 import pytest
 from homeassistant.components.sensor import SensorDeviceClass, SensorStateClass
 
-from custom_components.eltako_zgw16.mapping import classify_sensor, normalize_unit
+from custom_components.eltako_zgw16.mapping import classify_sensor, normalize_unit, resolve_unit
 
 
 @pytest.mark.parametrize(
@@ -39,3 +39,27 @@ def test_normalize_unit(raw, expected):
 )
 def test_classify_sensor(unit, name, device_class, state_class):
     assert classify_sensor(unit, name) == (device_class, state_class)
+
+
+@pytest.mark.parametrize(
+    ("unit", "name", "expected"),
+    [
+        ("kWh", "Total exported active energy", "kWh"),
+        ("A", "Total exported active energy", "kWh"),  # falsche Einheit vom Gateway
+        ("Watt", "L1 active power", "W"),
+        ("kW", "Total active power", "kW"),  # gleiche Groesse: nicht ueberschreiben
+        ("V", "L1 Current", "A"),
+        ("", "Current tariff", None),  # kein Messwert -> keine Einheit erfinden
+        ("", "L1 Current", "A"),  # fehlende Einheit aus dem Namen ableiten
+        (None, "Total exported active energy", "kWh"),
+        ("", "Frequency", "Hz"),
+        ("", "Voltage of L1 to N", "V"),
+        ("A", "Current tariff", "A"),  # unbekannte Zuordnung bleibt unveraendert
+        ("Unbekannt", "Total exported active energy", "Unbekannt"),
+        (None, "Total power factor", None),
+        ("W", "Total power factor", None),  # Leistungsfaktor hat nie eine Einheit
+        ("Watt", "L1 power factor", None),
+    ],
+)
+def test_resolve_unit(unit, name, expected):
+    assert resolve_unit(unit, name) == expected
