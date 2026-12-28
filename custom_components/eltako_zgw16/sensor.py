@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from homeassistant.components.sensor import SensorEntity
+from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
@@ -16,7 +16,13 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from . import gateway_identifier
 from .const import DOMAIN, CONF_DEVICE_ID
 from .coordinator import EltakoCoordinator
-from .mapping import classify_sensor, normalize_unit, resolve_unit
+from .mapping import (
+    classify_sensor,
+    needs_confirmation,
+    normalize_unit,
+    resolve_unit,
+    values_agree,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -131,7 +137,7 @@ class EltakoFunctionSensor(CoordinatorEntity[EltakoCoordinator], SensorEntity):
         self._attr_name = f"Eltako {friendly_name}" if has_legacy_entry else friendly_name
 
         api_unit = normalize_unit(unit)
-        resolved_unit = resolve_unit(unit, friendly_name)
+        resolved_unit = resolve_unit(unit, friendly_name, self._function_key)
         if resolved_unit != api_unit:
             _LOGGER.warning(
                 "Eltako: Das Gateway meldet fuer '%s' (Bus %s, Register %s) die Einheit %r, "
@@ -145,6 +151,11 @@ class EltakoFunctionSensor(CoordinatorEntity[EltakoCoordinator], SensorEntity):
             )
         self._api_unit = api_unit
         self._unit_warned = False
+        self._friendly_name = friendly_name
+        self._value: Any | None = None
+        self._pending: float | None = None
+        self._pending_count = 0
+        self._glitch_warned = False
         self._attr_native_unit_of_measurement = resolved_unit
         self._attr_device_class, self._attr_state_class = classify_sensor(
             resolved_unit, friendly_name
@@ -166,6 +177,69 @@ class EltakoFunctionSensor(CoordinatorEntity[EltakoCoordinator], SensorEntity):
             model=device.get("deviceType", "Eltako Device"),
         )
 
+        self._update_value()
+
+    def _raw_function(self) -> dict[str, Any] | None:
+        data = (self.coordinator.data or {}).get(self._address) or {}
+        for func in data.get("device", {}).get("functions", []):
+            if func.get("key", "").strip() == self._function_key:
+                return func
+        return None
+
+    def _update_value(self) -> None:
+        """Neuen Wert uebernehmen und offensichtliche Ausreisser des Gateways verwerfen."""
+        func = self._raw_function()
+        if func is None:
+            return
+        value = func.get("value")
+
+        # Die Einheit der Antwort wird bewusst nicht zum Verwerfen genutzt: Das Gateway
+        # liefert sie oft falsch, der Wert selbst ist dann meist korrekt. Die Einheit
+        # kommt aus der Registertabelle; Ausreisser faengt die Plausibilitaetspruefung ab.
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            self._value = value  # Text-/Statuswerte unveraendert uebernehmen
+            return
+
+        prev = self._value
+        is_energy = self._attr_device_class == SensorDeviceClass.ENERGY
+        if prev is None:
+            # Zaehlerstaende: ersten Wert erst nach Bestaetigung uebernehmen,
+            # sonst entstehen im Energie-Dashboard falsche Spruenge.
+            suspicious = is_energy
+        else:
+            suspicious = needs_confirmation(
+                self._attr_device_class,
+                self._attr_native_unit_of_measurement,
+                prev,
+                value,
+            )
+
+        if suspicious:
+            confirmed = self._pending is not None and values_agree(self._pending, value)
+            self._pending_count += 1
+            if not confirmed and self._pending_count < 3:
+                self._pending = value
+                self._log_glitch("Sprung nicht bestaetigt", value)
+                return
+
+        self._value = value
+        self._pending = None
+        self._pending_count = 0
+
+    def _log_glitch(self, reason: str, value: Any) -> None:
+        level = logging.DEBUG if self._glitch_warned else logging.WARNING
+        self._glitch_warned = True
+        _LOGGER.log(
+            level,
+            "Eltako: Wert von %s (Bus %s, Register %s) verworfen (%s): %r. "
+            "Weitere solche Faelle fuer diesen Sensor werden nur im Debug-Log gezeigt.",
+            self._friendly_name,
+            self._address,
+            self._function_key,
+            reason,
+            value,
+        )
+
     def _current_api_unit(self) -> str | None:
         data = (self.coordinator.data or {}).get(self._address) or {}
         for func in data.get("device", {}).get("functions", []):
@@ -175,12 +249,13 @@ class EltakoFunctionSensor(CoordinatorEntity[EltakoCoordinator], SensorEntity):
 
     @callback
     def _handle_coordinator_update(self) -> None:
+        self._update_value()
         # Diagnose: einmalig warnen, wenn das Gateway die Einheit spaeter aendert.
         if not self._unit_warned:
             current = self._current_api_unit()
             if current is not None and current != self._api_unit:
                 self._unit_warned = True
-                _LOGGER.warning(
+                _LOGGER.debug(
                     "Eltako: Einheit von %s (Bus %s, Register %s) hat sich von %r auf %r "
                     "geaendert; es wird weiter %r verwendet.",
                     self.name,
@@ -198,10 +273,4 @@ class EltakoFunctionSensor(CoordinatorEntity[EltakoCoordinator], SensorEntity):
 
     @property
     def native_value(self) -> Any | None:
-        data = (self.coordinator.data or {}).get(self._address)
-        if not data:
-            return None
-        for func in data.get("device", {}).get("functions", []):
-            if func.get("key", "").strip() == self._function_key:
-                return func.get("value")
-        return None
+        return self._value
